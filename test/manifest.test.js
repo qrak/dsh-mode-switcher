@@ -14,6 +14,7 @@ test('package identity and license', () => {
   assert.equal(packageJson.license, 'MIT');
   assert.match(packageJson.version, /^\d+\.\d+\.\d+$/);
   assert.equal(packageJson.private, undefined);
+  assert.equal(packageJson.engines.dsh, '^0.3.0-rc.2');
 });
 
 test('bundle patch and client registration use the package name', () => {

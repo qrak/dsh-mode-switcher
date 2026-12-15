@@ -6,9 +6,19 @@ import vm from 'node:vm';
 function loadClient() {
   const source = readFileSync(new URL('../client.js', import.meta.url), 'utf8');
   let definition;
+  const jar = new Map();
+  const document = {};
+  Object.defineProperty(document, 'cookie', {
+    get: () => Array.from(jar, ([name, value]) => `${name}=${value}`).join('; '),
+    set: (raw) => {
+      const pair = String(raw).split(';')[0];
+      const at = pair.indexOf('=');
+      if (at > 0) jar.set(pair.slice(0, at), pair.slice(at + 1));
+    },
+  });
   const sandbox = {
     window: { __ModuleLoader__: { load(value) { definition = value; } } },
-    document: { cookie: '' },
+    document,
   };
   const localStore = new Map();
   sandbox.localStorage = {
@@ -28,10 +38,10 @@ function loadClient() {
     assert.equal(id, 'react', 'client requires only React');
     return react;
   });
-  return { definition, exported, sandbox };
+  return { definition, exported, sandbox, localStore };
 }
 
-const { definition, exported } = loadClient();
+const { definition, exported, localStore: sharedLocalStore } = loadClient();
 const core = exported.__test;
 const plain = (value) => JSON.parse(JSON.stringify(value));
 
@@ -60,15 +70,15 @@ test('sameModel compares provider, model and default effort', () => {
   assert.equal(core.sameModel(null, { provider: 'p', model: 'm' }), false);
 });
 
-test('parsePresets tolerates missing, corrupt and unknown data', () => {
+test('parsePresets tolerates missing, corrupt and old-format data', () => {
   const empty = { plan: null, build: null };
   assert.deepEqual(plain(core.parsePresets('')), empty);
   assert.deepEqual(plain(core.parsePresets('not json')), empty);
   assert.deepEqual(plain(core.parsePresets('[]')), empty);
-  assert.deepEqual(plain(core.parsePresets(JSON.stringify({ v: 2, plan: { provider: 'p', model: 'm' } }))), empty);
-  assert.deepEqual(plain(core.parsePresets(JSON.stringify({ v: 1, plan: null, build: null }))), empty);
+  assert.deepEqual(plain(core.parsePresets(JSON.stringify({ v: 1, plan: { provider: 'p', model: 'm' } }))), empty);
+  assert.deepEqual(plain(core.parsePresets(JSON.stringify({ v: 3, plan: { provider: 'p', model: 'm' } }))), empty);
   assert.deepEqual(
-    plain(core.parsePresets(JSON.stringify({ v: 1, plan: { provider: 'p', model: 'plan', reasoningEffort: 'max' } }))),
+    plain(core.parsePresets(JSON.stringify({ v: 2, plan: { provider: 'p', model: 'plan', reasoningEffort: 'max' } }))),
     { plan: { provider: 'p', model: 'plan', reasoningEffort: 'max' }, build: null },
   );
 });
@@ -149,35 +159,57 @@ test('decide adopts the session model, restores on a mode change and saves manua
   assert.deepEqual(plain(dropped.state), { mode: true, model: plan });
 });
 
-test('presets persist through the cookie and the localStorage fallback', () => {
+test('presets persist per conversation through the cookie and localStorage', () => {
   const presets = {
     plan: model('plan', 'max'),
     build: model('build', 'high'),
   };
-  core.savePresets(presets);
-  assert.deepEqual(plain(core.getPresets()), presets);
-  assert.equal(core.storageStatus(), 'cookie');
+  core.savePresets('session-save', presets);
+  assert.deepEqual(plain(core.getPresets('session-save')), presets);
+  assert.deepEqual(plain(core.readPresetState('session-save')), { presets, storage: 'cookie' });
+  assert.equal(core.storageStatus('session-save'), 'cookie');
+  assert.ok(sharedLocalStore.has(core.localKey('session-save')));
+  assert.match(core.cookieName('session-save'), /^dsh_mode_switcher_presets_v2_/);
   const source = readFileSync(new URL('../client.js', import.meta.url), 'utf8');
   assert.ok(source.includes('document.cookie'));
   assert.ok(source.includes('localStorage.setItem'));
 });
 
-// Mirrors the DOM the plugin lives in: one composer card per session, input and chip as siblings.
+test('one conversation preset never leaks into another', () => {
+  const a = { plan: model('plan-a', 'max'), build: model('build-a', 'high') };
+  const b = { plan: model('plan-b', 'low'), build: model('build-b', 'high') };
+  core.savePresets('conversation-a', a);
+  core.savePresets('conversation-b', b);
+  assert.deepEqual(plain(core.getPresets('conversation-a')), a);
+  assert.deepEqual(plain(core.getPresets('conversation-b')), b);
+  assert.deepEqual(plain(core.getPresets('conversation-new')), { plan: null, build: null });
+});
+
+// Mirrors the DOM the plugin lives in: one composer card per session, with the
+// contenteditable host marked by data-composer-input and controls beside it.
 function fakeComposer(label) {
   const chip = { tag: `chip-${label}`, disabled: false, clicks: 0, click() { chip.clicks += 1; } };
   const card = {
     tag: `card-${label}`,
     parentElement: null,
-    hasAttribute: (name) => name === 'data-composer-card',
+    closest: (selector) => (selector === '[data-composer-card]' ? card : null),
     querySelector: (selector) => (selector === 'button[data-mode-switcher]' ? chip : null),
   };
   const input = {
     tag: `input-${label}`,
     parentElement: card,
-    hasAttribute: () => false,
-    querySelector: () => null,
+    closest: (selector) => {
+      if (selector === '[data-composer-input]') return input;
+      if (selector === '[data-composer-card]') return card;
+      return null;
+    },
   };
-  return { card, chip, input };
+  const button = {
+    tag: `button-${label}`,
+    parentElement: card,
+    closest: (selector) => (selector === '[data-composer-card]' ? card : null),
+  };
+  return { card, chip, input, button };
 }
 
 test('chipFor returns the chip of the composer holding the caret', () => {
@@ -189,38 +221,214 @@ test('chipFor returns the chip of the composer holding the caret', () => {
 });
 
 test('chipFor returns null outside a composer card', () => {
-  const orphan = { parentElement: null, hasAttribute: () => false, querySelector: () => null };
+  const orphan = { closest: () => null };
   assert.equal(core.chipFor(orphan), null);
   assert.equal(core.chipFor(null), null);
   assert.equal(core.chipFor(undefined), null);
 });
 
-test('toggleMode ignores a repeat press inside the guard window', async () => {
-  core.savePresets({ plan: null, build: null });
-  const calls = [];
+test('only the contenteditable composer input claims Tab, not controls in the card', () => {
+  const composer = fakeComposer('a');
+  assert.equal(core.isComposerElement(composer.input), true);
+  assert.equal(core.isComposerElement(composer.button), false);
+  assert.equal(core.isComposerElement(composer.card), false);
+  assert.equal(core.isComposerElement({ closest: () => null }), false);
+});
+
+test('the Tab listener ignores controls and injects and removes its CSS', () => {
+  const { exported, sandbox } = loadClient();
+  const listeners = new Map();
+  sandbox.window.addEventListener = (type, fn) => { listeners.set(type, fn); };
+  sandbox.window.removeEventListener = (type) => { listeners.delete(type); };
+  const styles = [];
+  sandbox.document.head = { appendChild: (style) => { styles.push(style); style.removed = false; } };
+  sandbox.document.createElement = () => ({ textContent: '', remove() { this.removed = true; } });
+  let queries = 0;
+  sandbox.document.querySelector = () => { queries += 1; return null; };
+  const cleanups = [];
+  const ctx = {
+    effect: (fn) => { cleanups.push(fn()); },
+    locale: { register: () => () => {} },
+    slots: { inject: (_name, fn) => fn(), register: () => () => {} },
+    remote: {
+      commands: { execute: async () => ({ ok: true, value: {} }) },
+      session: { selectModel: async () => ({ ok: true, value: { selected: null } }) },
+    },
+  };
+  exported.apply(ctx);
+  assert.equal(styles.length, 1);
+  assert.match(styles[0].textContent, /--ms-bg/);
+
+  const keydown = listeners.get('keydown');
+  const keyup = listeners.get('keyup');
+  const press = () => {
+    const event = {
+      key: 'Tab',
+      defaultPrevented: false,
+      repeat: false,
+      isComposing: false,
+      shiftKey: false,
+      ctrlKey: false,
+      altKey: false,
+      metaKey: false,
+      preventDefault() { this.defaultPrevented = true; },
+      stopPropagation() {},
+    };
+    keydown(event);
+    return event;
+  };
+
+  const composer = fakeComposer('a');
+  sandbox.document.activeElement = composer.input;
+  assert.equal(press().defaultPrevented, true);
+  assert.equal(composer.chip.clicks, 1);
+  assert.equal(queries, 2, 'the editable composer checks for an open listbox');
+
+  keyup({ key: 'Tab' });
+  sandbox.document.activeElement = composer.button;
+  assert.equal(press().defaultPrevented, false);
+  assert.equal(composer.chip.clicks, 1);
+  assert.equal(queries, 2, 'controls in the card do not touch the DOM for Tab');
+
+  sandbox.document.activeElement = { closest: () => null };
+  assert.equal(press().defaultPrevented, false);
+  assert.equal(composer.chip.clicks, 1);
+  assert.equal(queries, 2, 'editable elements outside the composer do not touch the DOM for Tab');
+
+  for (const cleanup of cleanups) {
+    if (typeof cleanup === 'function') cleanup();
+  }
+  assert.equal(styles[0].removed, true);
+  assert.equal(listeners.size, 0);
+});
+
+const okCommands = (calls) => ({
+  execute: async (sessionId, command) => {
+    calls.push(`${sessionId}:${command}`);
+    return { ok: true, value: {} };
+  },
+});
+const okModel = { selectModel: async () => ({ ok: true, value: { selected: null } }) };
+
+test('toggleMode restores the target conversation preset, never another conversation preset', async () => {
+  const buildA = model('build-a', 'high');
+  const planA = model('plan-a', 'max');
+  const buildB = model('build-b', 'low');
+  const planB = model('plan-b', 'max');
+  const buildC = model('build-c', 'high');
+  core.savePresets('conversation-a', { plan: planA, build: buildA });
+  core.savePresets('conversation-b', { plan: planB, build: buildB });
+  const selected = [];
   const ctx = {
     remote: {
-      commands: { execute: async (sessionId, command) => { calls.push(`${sessionId}:${command}`); return { ok: true, value: {} }; } },
-      session: { selectModel: async () => {} },
+      commands: okCommands([]),
+      session: {
+        selectModel: async (request) => {
+          selected.push(request);
+          return { ok: true, value: { selected: request } };
+        },
+      },
+    },
+  };
+
+  assert.equal((await core.toggleMode(ctx, 'conversation-a', false, buildA)).ok, true);
+  assert.equal((await core.toggleMode(ctx, 'conversation-b', false, buildB)).ok, true);
+  assert.deepEqual(plain(selected), [
+    { sessionId: 'conversation-a', ...planA },
+    { sessionId: 'conversation-b', ...planB },
+  ]);
+  assert.deepEqual(plain(core.getPresets('conversation-a')), { plan: planA, build: buildA });
+  assert.deepEqual(plain(core.getPresets('conversation-b')), { plan: planB, build: buildB });
+
+  assert.equal((await core.toggleMode(ctx, 'conversation-new', false, buildC)).ok, true);
+  assert.equal(selected.length, 2, 'an empty conversation inherits its own current model');
+  assert.deepEqual(plain(core.getPresets('conversation-new')), { plan: buildC, build: buildC });
+  assert.deepEqual(plain(core.getPresets('conversation-a')), { plan: planA, build: buildA });
+});
+
+test('toggleMode blocks only an in-flight switch and accepts the next one immediately after it settles', async () => {
+  core.savePresets('session-a', { plan: null, build: null });
+  const calls = [];
+  let release;
+  const ctx = {
+    remote: {
+      commands: {
+        execute: (sessionId, command) => {
+          calls.push(`${sessionId}:${command}`);
+          return sessionId === 'session-a' && command === '/plan'
+            ? new Promise((resolve) => { release = resolve; })
+            : Promise.resolve({ ok: true, value: {} });
+        },
+      },
+      session: okModel,
     },
   };
   const build = model('build', 'high');
 
-  const first = await core.toggleMode(ctx, 'session-a', false, build);
-  assert.equal(first.ok, true);
-  assert.deepEqual(calls, ['session-a:/plan']);
-
+  const first = core.toggleMode(ctx, 'session-a', false, build);
   const repeat = await core.toggleMode(ctx, 'session-a', false, build);
   assert.equal(repeat.ok, false);
   assert.equal(repeat.silent, true);
-  assert.deepEqual(calls, ['session-a:/plan'], 'second press inside the window must not reach the host');
+  assert.deepEqual(calls, ['session-a:/plan'], 'the in-flight press must not reach the host twice');
+
+  release({ ok: true, value: {} });
+  assert.equal((await first).ok, true);
+
+  const next = await core.toggleMode(ctx, 'session-a', true, build);
+  assert.equal(next.ok, true);
+  assert.deepEqual(calls, ['session-a:/plan', 'session-a:/plan off'], 'no time-based cooldown remains');
 
   const other = await core.toggleMode(ctx, 'session-b', false, build);
   assert.equal(other.ok, true);
-  assert.deepEqual(calls, ['session-a:/plan', 'session-b:/plan'], 'another session is not throttled');
+  assert.deepEqual(calls.at(-1), 'session-b:/plan', 'another session is independent');
+});
 
-  await new Promise((resolve) => setTimeout(resolve, core.REPEAT_GUARD_MS + 50));
-  const later = await core.toggleMode(ctx, 'session-a', true, build);
-  assert.equal(later.ok, true);
-  assert.deepEqual(calls.at(-1), 'session-a:/plan off');
+test('a failed selectModel result is visible and clears the invalid preset', async () => {
+  const build = model('build', 'high');
+  const invalid = model('missing', 'max');
+  core.savePresets('session-fail', { plan: invalid, build });
+  const calls = [];
+  const ctx = {
+    remote: {
+      commands: okCommands(calls),
+      session: {
+        selectModel: async () => ({
+          ok: false,
+          error: { code: 'session/model-unavailable', message: 'model is gone' },
+        }),
+      },
+    },
+  };
+
+  const result = await core.toggleMode(ctx, 'session-fail', false, build);
+  assert.equal(result.ok, false);
+  assert.equal(result.kind, 'model');
+  assert.equal(result.error, 'session/model-unavailable: model is gone');
+  assert.deepEqual(plain(core.getPresets('session-fail')), { plan: null, build });
+  assert.deepEqual(calls, ['session-fail:/plan']);
+});
+
+test('a late model failure does not clear a preset saved in the meantime', async () => {
+  const build = model('build', 'high');
+  const invalid = model('missing', 'max');
+  const newer = model('newer', 'max');
+  core.savePresets('session-race', { plan: invalid, build });
+  let settleModel;
+  const ctx = {
+    remote: {
+      commands: okCommands([]),
+      session: {
+        selectModel: () => new Promise((resolve) => { settleModel = resolve; }),
+      },
+    },
+  };
+
+  const pending = core.toggleMode(ctx, 'session-race', false, build);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  core.savePresets('session-race', { plan: newer, build });
+  settleModel({ ok: false, error: { code: 'session/model-unavailable', message: 'model is gone' } });
+  const result = await pending;
+  assert.equal(result.ok, false);
+  assert.equal(result.kind, 'model');
+  assert.deepEqual(plain(core.getPresets('session-race')), { plan: newer, build });
 });

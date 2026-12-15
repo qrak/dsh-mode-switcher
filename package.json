@@ -1,7 +1,7 @@
 {
   "name": "@qrak/dsh-mode-switcher",
-  "version": "1.1.0",
-  "description": "Tab toggles Plan/Build in DeepSeek Harness; each mode keeps its own model and reasoning preset across restarts.",
+  "version": "1.2.0",
+  "description": "Tab toggles Plan/Build in DeepSeek Harness; each conversation keeps its own model and reasoning preset per mode across restarts.",
   "type": "module",
   "exports": {
     ".": "./index.js",
@@ -35,7 +35,7 @@
     }
   },
   "engines": {
-    "dsh": ">=0.2.0-rc.1"
+    "dsh": "^0.3.0-rc.2"
   },
   "scripts": {
     "check": "node --check index.js && node --check filter.js && node --check client.js",
